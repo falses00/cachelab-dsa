@@ -313,6 +313,19 @@ const Lab = (() => {
     return notes.map(([terms,title,body],i)=>({title,body,score:tags[i]+terms.split(' ').filter(t=>reason.toUpperCase().includes(t)).length}))
       .sort((a,b)=>b.score-a.score).slice(0,2);
   }
+  // Hold the workload family constant. Replay identical validation batches for every decision.
+  function validate(s,r) {
+    let passed=0, worst=null;
+    const total=12;
+    for(let batch=1;batch<=total;batch++) {
+      const alt={...s,seed:(s.seed+997*batch)%100003,round:s.round+1};
+      const result=simulate(traffic(alt.scene,alt.seed),r.mode,r.size);
+      if(passes(result,alt)) passed++;
+      else if((!worst || result.rate<worst.rate) && explore(alt).feasible.length)
+        worst={batch,alt,rate:result.rate};
+    }
+    return {passed,total,worst};
+  }
   // Search for a counterexample where the submitted policy fails but a feasible alternative exists.
   function coach(s,r,reason='') {
     const {runs,feasible}=explore(s);
@@ -336,7 +349,7 @@ const Lab = (() => {
         if(!task || task.score<score) task=candidate;
       }
     }
-    return {best,rival,diff,feasible:feasible.length,notes:retrieve(s,r,reason),task,searched,choices};
+    return {best,rival,diff,feasible:feasible.length,notes:retrieve(s,r,reason),task,searched,choices,validation:validate(s,r)};
   }
   return {scenes,modes,traffic,simulate,passes,explore,coach};
 })();
@@ -505,17 +518,23 @@ function feedback(chosen){
  const gap=a.rival.hits-r.hits;
  const line=a.diff<0?'两种策略的命中序列一致。':'第一次分歧发生在第 '+(a.diff+1)+' 次请求 '+sku(r.log[a.diff].id)+'。';
  const verdict=b?'满足双重约束的最低成本方案之一是 <b>'+config(b)+'</b>，每天 ¥'+b.cost+'，命中率 '+pct(b.rate)+'。':'当前约束无解，请调整业务目标。';
+ const {passed,total,worst}=a.validation;
+ const check='<h3>上线前复测　'+passed+' / '+total+' 批达标</h3>'+
+  '<p>保持场景和配置不变，再换 12 批请求，每批 120 次。'+
+  (worst?'第 '+worst.batch+' 批命中率为 '+pct(worst.rate)+'，'+(r.cost>s.budget?'成本仍超预算。':'低于目标。')+'该批有可行方案。</p><button class="more" id="retryBatch">复现第 '+worst.batch+' 批</button>':
+   passed===total?'本次全部达标，可尝试缩容后再测。</p>':'未找到可以通过调整配置解决的失败批次。</p>');
  const plan=task?'<h3>'+task.alt.title+'</h3><p>沿用原方案，命中率为 '+pct(task.prior.rate)+'，日成本 ¥'+task.prior.cost+'。</p><div class="callout">把命中率做到至少 '+task.alt.goal+'%，每天最多花 ¥'+task.alt.budget+'。'+(passes(task.prior,task.alt)?'试着进一步降低成本。':'先找出原方案失效的原因。')+'</div><button id="challenge" class="primary wide">开始针对性复练 '+icon('arrow')+'</button>':'<p>未找到可解的新场景，请切换场景。</p>';
  $('coach').innerHTML='<div class="analysis"><section class="box"><div class="row"><h2>'+icon('brain')+'智能体复盘</h2>'+badge(r,s)+'</div><p class="muted">'+(review?'已提交':'当前模拟 · 尚未提交')+'　'+config(r)+'　'+pct(r.rate)+'　¥'+r.cost+' / 天</p>'+
  (reason?'<p>决策依据　'+safe(reason)+'</p>':'')+
  '<h3>对照实验</h3><p>只换为 '+a.rival.mode+'，命中率为 '+pct(a.rival.rate)+'，回源'+(gap===0?'次数不变':(gap>0?'减少':'增加')+Math.abs(gap)+' 次')+'。'+line+'</p>'+
  '<div class="callout">'+verdict+'</div><h3>知识库建议</h3>'+a.notes.map(n=>'<p><b>'+n.title+'</b>　'+n.body+'</p>').join('')+
  '<div class="actions"><button id="again">返回调整</button>'+(b?'<button id="reference">试用参考方案</button>':'')+'</div></section>'+
- '<section class="box"><h2>'+icon('target')+'下一轮任务</h2><p>智能体试跑了 '+a.searched+' 条新轨迹，优先挑选原方案容易失效且有解的任务。</p>'+plan+
+ '<section class="box"><h2>'+icon('target')+'下一轮任务</h2><p>智能体试跑了 '+a.searched+' 条新轨迹，优先挑选原方案容易失效且有解的任务。</p>'+plan+check+
  '<details class="more"><summary>查看智能体执行过程</summary><p>模拟 27 组参数 → 筛出 '+a.feasible+' 组达标方案 → 检索 2 条知识 → 搜索新流量 → 校验可解性。</p><p>本地搜索智能体使用大模型预先编写的案例及知识条目，运行时不调用云端大模型。</p></details></section></div>'+
  '<section class="box" id="history"><div class="row"><h2>'+icon('list')+'决策记录</h2>'+(log.length?'<button id="export">导出记录</button>':'')+'</div>'+
  (log.length?log.map((x,i)=>'<details><summary>'+safe(scenes[x.scene].title)+'　'+config(x)+'　'+pct(simulate(traffic(x.scene,x.seed),x.mode,x.size).rate)+'</summary><p>'+safe(x.reason)+'</p><button data-open="'+i+'">还原本轮</button></details>').join(''):'<p class="muted">在工作台提交方案后，这里会保留最近 20 次决策。</p>')+'</section>';
  $('again').onclick=()=>showPage('lab');
+ if(worst)$('retryBatch').onclick=()=>startScene(worst.alt,r.mode,r.size);
  if(b)$('reference').onclick=()=>apply(b.mode,b.size);
  if(task){
   $('challenge').onclick=()=>startScene(task.alt,r.mode,r.size);
